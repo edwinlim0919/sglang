@@ -84,6 +84,47 @@ _AITER_GFX95_CK_W8A8_MAX_SAFE_M = {
     (4608, 4096): 512,  # TP4 attn qkv/gate proj: CK NaN at M>=2048 on ROCm 7.0
 }
 
+# aiter's tuned per-(M, N, K) dispatch for gemm_a8w8_blockscale_bpreshuffle can
+# select a cktile kernel variant that cannot consume the (required) column-major
+# activation scale and raises "view size is not compatible with input tensor's
+# size and stride". Empirically confirmed at aiter c16d44b9 (see
+# dsv4_pd/dcp_phase0/tp4_fp8_repro.py): decode-capture M in {184, 192} at
+# (N=7168, K=768) — the DeepSeek-V4 TP4 shared-experts down_proj — plus
+# arbitrary prefill-chunk M at the same shapes. The column-major layout itself
+# is numerically REQUIRED (row-major returns ~500x errors), and the weight is
+# bpreshuffle-laid-out at load time, so the ONLY safe fallback is aiter's own
+# triton-preshuffle branch (same shuffled weight, same scales) — the exact
+# fallback aiter's dispatch uses for libtype=="triton" configs.
+_CKTILE_VIEW_FALLBACK_WARNED: set = set()
+
+
+def _bpreshuffle_triton_gemm_fallback(q_input, weight, x_scale, weight_scale, out_dtype):
+    from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import (
+        gemm_a8w8_blockscale_preshuffle,
+    )
+
+    n, k = weight.shape
+    m = q_input.shape[0]
+    key = (m, n, k)
+    if key not in _CKTILE_VIEW_FALLBACK_WARNED:
+        _CKTILE_VIEW_FALLBACK_WARNED.add(key)
+        logger.warning(
+            "aiter cktile gemm_a8w8_blockscale_bpreshuffle cannot consume the "
+            "column-major scale at M=%d N=%d K=%d ('view size is not compatible'); "
+            "falling back to the aiter triton preshuffle gemm for this cell.",
+            m, n, k,
+        )
+    y = torch.empty((m, n), dtype=out_dtype, device=q_input.device)
+    return gemm_a8w8_blockscale_preshuffle(
+        q_input,
+        weight.reshape(n // 16, k * 16),
+        x_scale,
+        weight_scale,
+        dtype=out_dtype,
+        y=y,
+        is_x_scale_tranposed=x_scale.stride(0) != 1,
+    )
+
 
 class _MXFP4QuantizedData(MXFP4QuantizeUtil):
     def __init__(
@@ -1223,13 +1264,26 @@ def aiter_w8a8_block_fp8_linear(
     else:
         gemm_a8w8_blockscale_op = ck_gemm_a8w8_blockscale
 
-    output = gemm_a8w8_blockscale_op(
-        q_input,
-        weight,
-        x_scale,
-        weight_scale,
-        dtype=torch.bfloat16 if input_scale is not None else input.dtype,
-    )
+    _out_dtype = torch.bfloat16 if input_scale is not None else input.dtype
+    try:
+        output = gemm_a8w8_blockscale_op(
+            q_input,
+            weight,
+            x_scale,
+            weight_scale,
+            dtype=_out_dtype,
+        )
+    except RuntimeError as e:
+        # Broken cktile kernel variant for this (M, N, K): fall back within the
+        # preshuffle family (see _bpreshuffle_triton_gemm_fallback above).
+        if (
+            gemm_a8w8_blockscale_op is not gemm_a8w8_blockscale_bpreshuffle
+            or "view size is not compatible" not in str(e)
+        ):
+            raise
+        output = _bpreshuffle_triton_gemm_fallback(
+            q_input, weight, x_scale, weight_scale, _out_dtype
+        )
 
     if bias is not None:
         output += bias
